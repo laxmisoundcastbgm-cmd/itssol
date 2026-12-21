@@ -91,19 +91,22 @@ def best_pair(mint, pairs):
     return max(c, key=lambda p: (p.get("liquidity") or {}).get("usd", 0), default=None)
 
 def new_pool_candidates():
-    """Newest Solana pools that pass the quick filters. Returns list of (mint, buyers_m5)."""
+    """Newest Solana pools that pass the quick filters. Prints a report of why pools were rejected."""
     d = get(f"{GT}/networks/solana/new_pools?page=1", headers={"accept": "application/json;version=20230302"})
     if not d:
         return []
+    pools = d.get("data", [])
+    why = {"not_sol_quote": 0, "age": 0, "liq": 0, "vol": 0, "buyers": 0, "ratio": 0, "momentum": 0, "error": 0}
+    first_err = ""
     out = []
-    for pool in d.get("data", []):
+    for pool in pools:
         try:
             a = pool["attributes"]
             rel = pool["relationships"]
             base = rel["base_token"]["data"]["id"].replace("solana_", "")
             quote = rel["quote_token"]["data"]["id"].replace("solana_", "")
             if quote != SOL:
-                continue
+                why["not_sol_quote"] += 1; continue
             created = datetime.fromisoformat(a["pool_created_at"].replace("Z", "+00:00"))
             age_min = (datetime.now(timezone.utc) - created).total_seconds() / 60
             tx = (a.get("transactions") or {}).get("m5", {})
@@ -112,115 +115,24 @@ def new_pool_candidates():
             chg5 = f((a.get("price_change_percentage") or {}).get("m5"))
             chg1 = f((a.get("price_change_percentage") or {}).get("h1"))
             liq = f(a.get("reserve_in_usd"))
-            if (MIN_AGE_MIN <= age_min <= MAX_AGE_MIN and liq >= MIN_LIQ and vol5 >= MIN_VOL_M5
-                    and buyers >= MIN_BUYERS_M5 and buys >= MIN_BUY_RATIO * max(sells, 1)
-                    and MIN_CHG_M5 <= chg5 <= MAX_CHG_M5 and chg1 <= MAX_CHG_H1):
+            if not (MIN_AGE_MIN <= age_min <= MAX_AGE_MIN):
+                why["age"] += 1
+            elif liq < MIN_LIQ:
+                why["liq"] += 1
+            elif vol5 < MIN_VOL_M5:
+                why["vol"] += 1
+            elif buyers < MIN_BUYERS_M5:
+                why["buyers"] += 1
+            elif buys < MIN_BUY_RATIO * max(sells, 1):
+                why["ratio"] += 1
+            elif not (MIN_CHG_M5 <= chg5 <= MAX_CHG_M5 and chg1 <= MAX_CHG_H1):
+                why["momentum"] += 1
+            else:
                 out.append((base, buyers))
-        except Exception:
-            continue
+        except Exception as e:
+            why["error"] += 1
+            if not first_err:
+                first_err = repr(e)[:120]
+    print(f"scan: {len(pools)} pools, passed {len(out)}, rejected {why}" + (f" first_error={first_err}" if first_err else ""))
     out.sort(key=lambda x: -x[1])
     return [m for m, _ in out]
-
-def mint_is_safe(mint):
-    """Fail closed: mint and freeze authority must both be renounced."""
-    try:
-        r = requests.post(RPC, json={"jsonrpc": "2.0", "id": 1, "method": "getAccountInfo",
-                          "params": [mint, {"encoding": "jsonParsed"}]}, timeout=20).json()
-        info = r["result"]["value"]["data"]["parsed"]["info"]
-        return info.get("mintAuthority") is None and info.get("freezeAuthority") is None
-    except Exception as e:
-        print("safety check failed:", e)
-        return None   # unknown: try again later
-
-def equity(s):
-    return s["cash"] + sum(p["usd"] for p in s["positions"])
-
-def sell(s, pos, price, reason):
-    proceeds = pos["usd"] * (price / pos["entry"]) * (1 - COST_PCT)
-    pnl = proceeds - TRADE_USD
-    s["cash"] += proceeds
-    log_trade([now(), "SELL", pos["symbol"], pos["mint"], price, round(proceeds, 4), round(pnl, 4), reason])
-    print(f"SELL {pos['symbol']} pnl {pnl:+.3f} ({reason})")
-
-def manage(s):
-    if not s["positions"]:
-        return
-    pairs = pairs_for([p["mint"] for p in s["positions"]])
-    keep = []
-    for pos in s["positions"]:
-        pr = best_pair(pos["mint"], pairs)
-        age_min = (time.time() - pos["t"]) / 60
-        if not pr:
-            if age_min >= MAX_HOLD_MIN:
-                sell(s, pos, pos["entry"] * 0.5, "no price data (assumed -50%)")
-            else:
-                keep.append(pos)
-            continue
-        price = f(pr.get("priceUsd"))
-        liq = (pr.get("liquidity") or {}).get("usd", 0)
-        pos["peak"] = max(pos.get("peak", pos["entry"]), price)
-        ch = price / pos["entry"] - 1
-        peak_ch = pos["peak"] / pos["entry"] - 1
-        if liq and pos.get("liq") and liq < pos["liq"] * (1 - RUG_LIQ_DROP):
-            sell(s, pos, price * 0.7, "liquidity drop (rug?)")
-        elif ch <= STOP_LOSS:
-            sell(s, pos, price, "stop loss")
-        elif ch >= TAKE_PROFIT:
-            sell(s, pos, price, "take profit")
-        elif peak_ch >= TRAIL_START and price <= pos["peak"] * (1 - TRAIL_GAP):
-            sell(s, pos, price, "trailing stop")
-        elif age_min >= MAX_HOLD_MIN:
-            sell(s, pos, price, "time exit")
-        else:
-            keep.append(pos)
-    s["positions"] = keep
-
-def enter(s):
-    if len(s["positions"]) >= MAX_POSITIONS or s["cash"] < TRADE_USD:
-        return
-    if equity(s) < START_CASH * STOP_IF_EQUITY_BELOW:
-        print("Loss limit hit - not opening new trades.")
-        return
-    held = {p["mint"] for p in s["positions"]}
-    mints = [m for m in new_pool_candidates() if m not in s["recent"] and m not in held]
-    if not mints:
-        print("no new candidates")
-        return
-    pairs = pairs_for(mints[:30])
-    for m in mints:
-        if len(s["positions"]) >= MAX_POSITIONS or s["cash"] < TRADE_USD:
-            break
-        p = best_pair(m, pairs)
-        if not p:
-            continue
-        liq = (p.get("liquidity") or {}).get("usd", 0)
-        price = f(p.get("priceUsd"))
-        if liq < MIN_LIQ or price <= 0:
-            s["recent"][m] = time.time(); continue
-        safe = mint_is_safe(m)
-        if safe is None:
-            continue
-        s["recent"][m] = time.time()
-        if not safe:
-            continue
-        s["cash"] -= TRADE_USD
-        s["positions"].append({"mint": m, "symbol": p["baseToken"]["symbol"], "entry": price,
-                               "usd": TRADE_USD * (1 - COST_PCT), "t": time.time(), "peak": price, "liq": liq})
-        log_trade([now(), "BUY", p["baseToken"]["symbol"], m, price, TRADE_USD, 0, "new pool signal"])
-        print(f"BUY {p['baseToken']['symbol']} @ {price} (liq ${liq:,.0f})")
-
-if __name__ == "__main__":
-    s = load()
-    end = time.time() + LOOP_SECONDS
-    i = 0
-    while True:
-        s["recent"] = {k: v for k, v in s["recent"].items() if time.time() - v < 86400}
-        manage(s)
-        if i % SCAN_EVERY == 0:
-            enter(s)
-        save(s)
-        i += 1
-        if time.time() + POLL > end:
-            break
-        time.sleep(POLL)
-    print(f"cash {s['cash']:.3f} open {len(s['positions'])} equity~{equity(s):.3f}")
