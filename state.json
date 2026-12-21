@@ -1,15 +1,6 @@
 {
-  "cash": 4.0,
-  "positions": [
-    {
-      "mint": "6mfa9HkjJAKo3nBWhyffauGRXw5G1ayAVfyerL96pump",
-      "symbol": "FROGBOY",
-      "entry": 0.0001633,
-      "usd": 0.97,
-      "t": 1797834864.8257306
-    }
-  ],
-  "recent": {
-    "6mfa9HkjJAKo3nBWhyffauGRXw5G1ayAVfyerL96pump": 1797834864.825732
-  }
+  "v": 2,
+  "cash": 10.0,
+  "positions": [],
+  "recent": {}
 }
